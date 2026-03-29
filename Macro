@@ -1,0 +1,529 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+
+local player = Players.LocalPlayer
+local pGui = player:WaitForChild("PlayerGui")
+
+local FOLDER_NAME = "TimeMacroSaves"
+local AUTOLOAD_FILE = FOLDER_NAME .. "/autoload_config.txt"
+
+local recordings = {}
+local currentRecording = {}
+local isRecording = false
+local isPlaying = false
+local selectedRecord = nil
+local isUIVisible = true
+
+if isfolder and not isfolder(FOLDER_NAME) then
+    makefolder(FOLDER_NAME)
+end
+
+local function GetGameTime()
+    local success, result = pcall(function()
+        return pGui.TopbarStandard.Holders.Right:GetChildren()[4].IconButton.Menu.IconSpot.Contents.IconLabelContainer.IconLabel.Text
+    end)
+    return success and result or "Error"
+end
+
+-- --- ARGUMENT FORMATTER ---
+local function formatArgs(args)
+    local strArgs = {}
+    for i, v in ipairs(args) do
+        local t = typeof(v)
+        if t == "string" then table.insert(strArgs, '"' .. v .. '"')
+        elseif t == "Instance" then table.insert(strArgs, v.Name .. " [" .. v.ClassName .. "]")
+        elseif t == "Vector3" then table.insert(strArgs, "Vec3("..math.floor(v.X)..","..math.floor(v.Y)..","..math.floor(v.Z)..")")
+        elseif t == "table" then table.insert(strArgs, "{table}")
+        else table.insert(strArgs, tostring(v)) end
+    end
+    return "[" .. table.concat(strArgs, ", ") .. "]"
+end
+
+-- --- ADVANCED SERIALIZATION LOGIC ---
+local function getInstPath(inst)
+    if typeof(inst) ~= "Instance" then return nil end
+    local path = {}
+    local curr = inst
+    while curr and curr ~= game do table.insert(path, 1, curr.Name) curr = curr.Parent end
+    return path
+end
+
+local function resolveInstPath(pathTbl)
+    if not pathTbl then return nil end
+    local curr = game
+    for _, name in ipairs(pathTbl) do if curr then curr = curr:FindFirstChild(name) end end
+    return curr
+end
+
+local function serializeArg(arg)
+    local t = typeof(arg)
+    if t == "Instance" then return {__type = "Instance", path = getInstPath(arg)}
+    elseif t == "Vector3" then return {__type = "Vector3", x = arg.X, y = arg.Y, z = arg.Z}
+    elseif t == "CFrame" then return {__type = "CFrame", comps = {arg:components()}}
+    elseif t == "Color3" then return {__type = "Color3", r = arg.R, g = arg.G, b = arg.B}
+    elseif t == "table" then
+        local newTbl = {}
+        for k, v in pairs(arg) do newTbl[tostring(k)] = serializeArg(v) end
+        return {__type = "table", data = newTbl}
+    else return arg end
+end
+
+local function deserializeArg(arg)
+    if type(arg) == "table" then
+        if arg.__type == "Instance" then return resolveInstPath(arg.path)
+        elseif arg.__type == "Vector3" then return Vector3.new(arg.x, arg.y, arg.z)
+        elseif arg.__type == "CFrame" then return CFrame.new(unpack(arg.comps))
+        elseif arg.__type == "Color3" then return Color3.new(arg.r, arg.g, arg.b)
+        elseif arg.__type == "table" then
+            local newTbl = {}
+            for k, v in pairs(arg.data) do
+                local numKey = tonumber(k)
+                if numKey then newTbl[numKey] = deserializeArg(v) else newTbl[k] = deserializeArg(v) end
+            end
+            return newTbl
+        elseif arg.__isInst then return resolveInstPath(arg.path)
+        else
+            local newTbl = {}
+            for k, v in pairs(arg) do newTbl[k] = deserializeArg(v) end
+            return newTbl
+        end
+    end
+    return arg
+end
+
+local function serialize(data)
+    local encoded = {}
+    for _, entry in ipairs(data) do
+        local newEntry = {time = entry.time, callMethod = entry.callMethod, args = {}, remotePath = getInstPath(entry.remote)}
+        for i, arg in ipairs(entry.args) do newEntry.args[i] = serializeArg(arg) end
+        table.insert(encoded, newEntry)
+    end
+    return encoded
+end
+
+local function deserialize(data)
+    local decoded = {}
+    for _, entry in ipairs(data) do
+        local newEntry = {time = entry.time, callMethod = entry.callMethod or "InvokeServer", args = {}, remote = resolveInstPath(entry.remotePath)}
+        for i, arg in ipairs(entry.args) do newEntry.args[i] = deserializeArg(arg) end
+        table.insert(decoded, newEntry)
+    end
+    return decoded
+end
+
+-- --- MODERN GLASSY UI SETUP ---
+local screenGui = Instance.new("ScreenGui", pGui)
+screenGui.ResetOnSpawn = false
+screenGui.Name = "TimeMacroGlassUI"
+
+-- --- NOTIFICATION SYSTEM ---
+local notifContainer = Instance.new("Frame", screenGui)
+notifContainer.Size = UDim2.new(0, 240, 1, -50)
+notifContainer.Position = UDim2.new(1, -260, 0, 25)
+notifContainer.BackgroundTransparency = 1
+local notifLayout = Instance.new("UIListLayout", notifContainer)
+notifLayout.Padding = UDim.new(0, 10)
+notifLayout.VerticalAlignment = Enum.VerticalAlignment.Bottom
+notifLayout.HorizontalAlignment = Enum.HorizontalAlignment.Right
+
+local function sendNotification(titleText, descText, accentColor)
+    -- Fixed height wrapper for layout stability
+    local wrapper = Instance.new("Frame", notifContainer)
+    wrapper.Size = UDim2.new(1, 0, 0, 65)
+    wrapper.BackgroundTransparency = 1
+    
+    local notifCard = Instance.new("CanvasGroup", wrapper)
+    notifCard.Size = UDim2.new(1, 0, 1, 0)
+    notifCard.Position = UDim2.new(0, 50, 0, 0) -- Start slightly to the right
+    notifCard.GroupTransparency = 1
+    notifCard.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+    notifCard.BackgroundTransparency = 0.2
+    
+    local corner = Instance.new("UICorner", notifCard)
+    corner.CornerRadius = UDim.new(0, 8)
+    local stroke = Instance.new("UIStroke", notifCard)
+    stroke.Color = Color3.fromRGB(255, 255, 255)
+    stroke.Transparency = 0.8
+    stroke.Thickness = 1
+    
+    local accent = Instance.new("Frame", notifCard)
+    accent.Size = UDim2.new(0, 4, 1, 0)
+    accent.BackgroundColor3 = accentColor or Color3.fromRGB(255, 255, 255)
+    accent.BorderSizePixel = 0
+    local aCorner = Instance.new("UICorner", accent)
+    aCorner.CornerRadius = UDim.new(0, 8)
+    
+    local title = Instance.new("TextLabel", notifCard)
+    title.Size = UDim2.new(1, -20, 0, 25)
+    title.Position = UDim2.new(0, 15, 0, 5)
+    title.BackgroundTransparency = 1
+    title.Text = titleText
+    title.Font = Enum.Font.GothamBold
+    title.TextColor3 = Color3.new(1, 1, 1)
+    title.TextSize = 14
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    
+    local desc = Instance.new("TextLabel", notifCard)
+    desc.Size = UDim2.new(1, -20, 0, 25)
+    desc.Position = UDim2.new(0, 15, 0, 30)
+    desc.BackgroundTransparency = 1
+    desc.Text = descText
+    desc.Font = Enum.Font.Gotham
+    desc.TextColor3 = Color3.fromRGB(200, 200, 200)
+    desc.TextSize = 12
+    desc.TextXAlignment = Enum.TextXAlignment.Left
+    desc.TextWrapped = true
+    
+    -- Animate In
+    TweenService:Create(notifCard, TweenInfo.new(0.4, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {
+        Position = UDim2.new(0, 0, 0, 0),
+        GroupTransparency = 0
+    }):Play()
+    
+    -- Auto-delete after 3 seconds
+    task.spawn(function()
+        task.wait(3)
+        local outTween = TweenService:Create(notifCard, TweenInfo.new(0.4, Enum.EasingStyle.Quart, Enum.EasingDirection.In), {
+            Position = UDim2.new(0, 50, 0, 0),
+            GroupTransparency = 1
+        })
+        outTween:Play()
+        outTween.Completed:Wait()
+        wrapper:Destroy()
+    end)
+end
+
+-- Floating Toggle Button
+local toggleBtn = Instance.new("TextButton", screenGui)
+toggleBtn.Size = UDim2.new(0, 120, 0, 35)
+toggleBtn.Position = UDim2.new(1, -140, 0.5, 0)
+toggleBtn.AnchorPoint = Vector2.new(0, 0.5)
+toggleBtn.BackgroundColor3 = Color3.fromRGB(30, 30, 35)
+toggleBtn.BackgroundTransparency = 0.2
+toggleBtn.Text = "Toggle Macro"
+toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleBtn.Font = Enum.Font.GothamSemibold
+toggleBtn.TextSize = 14
+local toggleCorner = Instance.new("UICorner", toggleBtn)
+toggleCorner.CornerRadius = UDim.new(0, 8)
+local toggleStroke = Instance.new("UIStroke", toggleBtn)
+toggleStroke.Color = Color3.fromRGB(255, 255, 255)
+toggleStroke.Transparency = 0.8
+toggleStroke.Thickness = 1.5
+
+-- Main Frame
+local frame = Instance.new("CanvasGroup", screenGui)
+frame.Size = UDim2.new(0, 280, 0, 420)
+local visiblePos = UDim2.new(0.5, -140, 0.3, 0)
+local hiddenPos = UDim2.new(0.5, -140, 0.35, 0)
+frame.Position = visiblePos
+frame.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+frame.BackgroundTransparency = 0.35
+frame.Active = true
+frame.Draggable = true 
+
+local uiCorner = Instance.new("UICorner", frame)
+uiCorner.CornerRadius = UDim.new(0, 12)
+local uiStroke = Instance.new("UIStroke", frame)
+uiStroke.Color = Color3.fromRGB(255, 255, 255)
+uiStroke.Transparency = 0.8
+uiStroke.Thickness = 1.5
+
+local layout = Instance.new("UIListLayout", frame)
+layout.Padding = UDim.new(0, 8)
+layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+layout.SortOrder = Enum.SortOrder.LayoutOrder
+
+local function makeElement(class, text, color, height)
+    local el = Instance.new(class)
+    el.Size = UDim2.new(0.9, 0, 0, height)
+    if class == "TextButton" or class == "TextLabel" or class == "TextBox" then
+        el.Text = text
+        el.Font = Enum.Font.GothamSemibold
+        el.TextColor3 = Color3.fromRGB(240, 240, 240)
+        el.BackgroundColor3 = color or Color3.fromRGB(255, 255, 255)
+        el.BackgroundTransparency = class == "TextLabel" and 1 or 0.2
+        el.TextSize = 14
+        
+        if class ~= "TextLabel" then
+            local corner = Instance.new("UICorner", el)
+            corner.CornerRadius = UDim.new(0, 6)
+            local stroke = Instance.new("UIStroke", el)
+            stroke.Color = Color3.fromRGB(255, 255, 255)
+            stroke.Transparency = 0.85
+        end
+    end
+    el.Parent = frame
+    return el
+end
+
+local spacer = Instance.new("Frame", frame)
+spacer.Size = UDim2.new(1, 0, 0, 5)
+spacer.BackgroundTransparency = 1
+
+local title = makeElement("TextLabel", "Time Macro System", nil, 25)
+title.TextSize = 18
+title.Font = Enum.Font.GothamBold
+
+local timeDisplay = makeElement("TextLabel", "Detected Time: 0:00", nil, 20)
+timeDisplay.TextColor3 = Color3.fromRGB(200, 200, 200)
+
+local recordBtn = makeElement("TextButton", "Start Recording", Color3.fromRGB(180, 50, 50), 40)
+
+local saveContainer = Instance.new("Frame", frame)
+saveContainer.Size = UDim2.new(0.9, 0, 0, 35)
+saveContainer.BackgroundTransparency = 1
+local saveInput = makeElement("TextBox", "", Color3.fromRGB(40, 40, 45), 35)
+saveInput.Parent = saveContainer
+saveInput.Size = UDim2.new(0.65, 0, 1, 0)
+saveInput.PlaceholderText = "Save name..."
+local saveBtn = makeElement("TextButton", "Save", Color3.fromRGB(50, 160, 80), 35)
+saveBtn.Parent = saveContainer
+saveBtn.Size = UDim2.new(0.3, 0, 1, 0)
+saveBtn.Position = UDim2.new(0.7, 0, 0, 0)
+
+local dropdownBtn = makeElement("TextButton", "Select Record ▼", Color3.fromRGB(60, 60, 65), 35)
+
+local dropdownList = Instance.new("ScrollingFrame", frame)
+dropdownList.Size = UDim2.new(0.9, 0, 0, 90)
+dropdownList.BackgroundColor3 = Color3.fromRGB(30, 30, 35)
+dropdownList.BackgroundTransparency = 0.5
+dropdownList.Visible = false
+dropdownList.ScrollBarThickness = 4
+dropdownList.BorderSizePixel = 0
+local listCorner = Instance.new("UICorner", dropdownList)
+listCorner.CornerRadius = UDim.new(0, 6)
+local listLayout = Instance.new("UIListLayout", dropdownList)
+listLayout.Padding = UDim.new(0, 2)
+
+local actionContainer = Instance.new("Frame", frame)
+actionContainer.Size = UDim2.new(0.9, 0, 0, 40)
+actionContainer.BackgroundTransparency = 1
+local playBtn = makeElement("TextButton", "Play", Color3.fromRGB(50, 120, 200), 40)
+playBtn.Parent = actionContainer
+playBtn.Size = UDim2.new(0.55, 0, 1, 0)
+local autoloadBtn = makeElement("TextButton", "★ Autoload", Color3.fromRGB(180, 160, 50), 40)
+autoloadBtn.Parent = actionContainer
+autoloadBtn.Size = UDim2.new(0.4, 0, 1, 0)
+autoloadBtn.Position = UDim2.new(0.6, 0, 0, 0)
+
+local deleteBtn = makeElement("TextButton", "Delete Selected", Color3.fromRGB(180, 80, 50), 30)
+
+-- --- LOGIC ---
+RunService.RenderStepped:Connect(function()
+    timeDisplay.Text = "Detected Time: " .. GetGameTime()
+end)
+
+local function toggleMenu()
+    isUIVisible = not isUIVisible
+    if isUIVisible then
+        frame.Visible = true
+        TweenService:Create(frame, TweenInfo.new(0.4, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {Position = visiblePos, GroupTransparency = 0}):Play()
+    else
+        local hideTween = TweenService:Create(frame, TweenInfo.new(0.4, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {Position = hiddenPos, GroupTransparency = 1})
+        hideTween:Play()
+        hideTween.Completed:Connect(function()
+            if not isUIVisible then frame.Visible = false end
+        end)
+    end
+end
+
+toggleBtn.MouseButton1Click:Connect(function()
+    toggleMenu()
+    sendNotification("UI Toggled", isUIVisible and "Menu Opened" or "Menu Hidden", Color3.fromRGB(200, 200, 200))
+end)
+
+-- 1. THE HOOK
+local oldNamecall
+oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+    local method = getnamecallmethod()
+    if isRecording and (method == "InvokeServer" or method == "FireServer") then
+        local args = {...}
+        task.spawn(function()
+            pcall(function()
+                local timestamp = GetGameTime()
+                print("[MACRO] Time: " .. timestamp .. " | Method: " .. method .. " | Remote: " .. self.Name .. " | Args: " .. formatArgs(args))
+                table.insert(currentRecording, {
+                    time = timestamp,
+                    remote = self,
+                    callMethod = method,
+                    args = args
+                })
+            end)
+        end)
+    end
+    return oldNamecall(self, ...)
+end)
+
+local function getSavedAutoload()
+    if isfile and isfile(AUTOLOAD_FILE) then return readfile(AUTOLOAD_FILE) end
+    return nil
+end
+
+local function updateDropdown()
+    for _, child in pairs(dropdownList:GetChildren()) do
+        if child:IsA("TextButton") then child:Destroy() end
+    end
+    
+    local count = 0
+    local targetAutoload = getSavedAutoload()
+    
+    for name, _ in pairs(recordings) do
+        count = count + 1
+        local btn = Instance.new("TextButton", dropdownList)
+        btn.Size = UDim2.new(1, 0, 0, 25)
+        btn.Text = name
+        btn.Font = Enum.Font.Gotham
+        btn.BackgroundColor3 = Color3.fromRGB(50, 50, 55)
+        btn.BackgroundTransparency = 0.2
+        btn.TextColor3 = Color3.new(1,1,1)
+        btn.BorderSizePixel = 0
+        
+        btn.MouseButton1Click:Connect(function()
+            selectedRecord = name
+            dropdownBtn.Text = name .. " ▼"
+            dropdownList.Visible = false
+            sendNotification("Selected", "Loaded file: " .. name, Color3.fromRGB(100, 150, 250))
+        end)
+    end
+    dropdownList.CanvasSize = UDim2.new(0, 0, 0, count * 27)
+    
+    if targetAutoload and recordings[targetAutoload] and not selectedRecord then
+        selectedRecord = targetAutoload
+        dropdownBtn.Text = targetAutoload .. " ▼"
+        sendNotification("Autoload Triggered", "Automatically selected: " .. targetAutoload, Color3.fromRGB(180, 160, 50))
+    end
+end
+
+local function loadFiles()
+    if listfiles then
+        for _, file in ipairs(listfiles(FOLDER_NAME)) do
+            if file:match("%.json$") then
+                local name = file:match("\\([^\\]+)%.json$") or file:match("/([^/]+)%.json$")
+                if name then
+                    local success, result = pcall(function() return HttpService:JSONDecode(readfile(file)) end)
+                    if success then recordings[name] = deserialize(result) end
+                end
+            end
+        end
+    end
+end
+
+loadFiles()
+updateDropdown()
+
+-- Buttons
+recordBtn.MouseButton1Click:Connect(function()
+    if isPlaying then return end
+    isRecording = not isRecording
+    if isRecording then
+        currentRecording = {}
+        recordBtn.Text = "STOP RECORDING"
+        recordBtn.BackgroundColor3 = Color3.fromRGB(120, 120, 120)
+        sendNotification("Recording", "Started logging remote calls...", Color3.fromRGB(180, 50, 50))
+    else
+        recordBtn.Text = "Start Recording"
+        recordBtn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+        sendNotification("Stopped", "Captured " .. #currentRecording .. " events.", Color3.fromRGB(120, 120, 120))
+    end
+end)
+
+dropdownBtn.MouseButton1Click:Connect(function() dropdownList.Visible = not dropdownList.Visible end)
+
+autoloadBtn.MouseButton1Click:Connect(function()
+    if selectedRecord then
+        if writefile then
+            writefile(AUTOLOAD_FILE, selectedRecord)
+            sendNotification("Autoload Saved", selectedRecord .. " will now load on startup.", Color3.fromRGB(180, 160, 50))
+        end
+    else
+        sendNotification("Error", "Please select a recording first.", Color3.fromRGB(180, 50, 50))
+    end
+end)
+
+saveBtn.MouseButton1Click:Connect(function()
+    local name = saveInput.Text
+    if name ~= "" and #currentRecording > 0 then
+        recordings[name] = currentRecording
+        if writefile then
+            writefile(FOLDER_NAME .. "/" .. name .. ".json", HttpService:JSONEncode(serialize(currentRecording)))
+        end
+        saveInput.Text = ""
+        updateDropdown()
+        sendNotification("Success", "Saved recording as: " .. name, Color3.fromRGB(50, 160, 80))
+    elseif name == "" then
+        sendNotification("Error", "Please type a save name.", Color3.fromRGB(180, 50, 50))
+    elseif #currentRecording == 0 then
+        sendNotification("Error", "Nothing to save. Record first!", Color3.fromRGB(180, 50, 50))
+    end
+end)
+
+deleteBtn.MouseButton1Click:Connect(function()
+    if selectedRecord and recordings[selectedRecord] then
+        local deletedName = selectedRecord
+        recordings[selectedRecord] = nil
+        if delfile then pcall(function() delfile(FOLDER_NAME .. "/" .. selectedRecord .. ".json") end) end
+        
+        if getSavedAutoload() == selectedRecord then
+            pcall(function() delfile(AUTOLOAD_FILE) end)
+        end
+        
+        selectedRecord = nil
+        dropdownBtn.Text = "Select Record ▼"
+        updateDropdown()
+        sendNotification("Deleted", "Removed recording: " .. deletedName, Color3.fromRGB(180, 80, 50))
+    else
+        sendNotification("Error", "Please select a recording to delete.", Color3.fromRGB(180, 50, 50))
+    end
+end)
+
+playBtn.MouseButton1Click:Connect(function()
+    if isPlaying then return end
+    if not selectedRecord or not recordings[selectedRecord] then 
+        sendNotification("Error", "Select a save to play.", Color3.fromRGB(180, 50, 50))
+        return 
+    end
+    
+    isPlaying = true
+    playBtn.Text = "PLAYING..."
+    playBtn.BackgroundColor3 = Color3.fromRGB(80, 160, 100)
+    sendNotification("Playing Macro", "Executing: " .. selectedRecord, Color3.fromRGB(50, 120, 200))
+    
+    local data = recordings[selectedRecord]
+    local playedIndices = {}
+    
+    local connection
+    connection = RunService.Heartbeat:Connect(function()
+        local currentTime = GetGameTime()
+        local allPlayed = true
+        
+        for i, entry in ipairs(data) do
+            if not playedIndices[i] then
+                allPlayed = false
+                if entry.time == currentTime and entry.remote then
+                    playedIndices[i] = true
+                    task.spawn(function()
+                        pcall(function()
+                            if entry.callMethod == "FireServer" then
+                                entry.remote:FireServer(unpack(entry.args))
+                            else
+                                entry.remote:InvokeServer(unpack(entry.args))
+                            end
+                        end)
+                    end)
+                end
+            end
+        end
+        
+        if allPlayed then
+            connection:Disconnect()
+            isPlaying = false
+            playBtn.Text = "Play"
+            playBtn.BackgroundColor3 = Color3.fromRGB(50, 120, 200)
+            sendNotification("Finished", "Macro completed successfully.", Color3.fromRGB(50, 160, 80))
+        end
+    end)
+end)
